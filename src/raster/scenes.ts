@@ -175,6 +175,222 @@ export function buildOverlapScene(seed = 7): Scene {
   };
 }
 
+/**
+ * 点光阴影样例场（题目精确数值）。
+ * 接收点 P=(0,0,0)，灯 L=(0,0,2)；地面大三角经过原点（质心即 P），
+ * 挡片在 z=1，顶点 (-1,-1,1)、(1,-1,1)、(0,1,1)，应遮挡 P。
+ * 把挡片移到 z=3 后整面位于灯的另一侧（线段之外），不再遮挡。
+ */
+export function buildPointLightScene(): Scene {
+  const ground: TriangleMesh = {
+    id: 'ground',
+    name: '接收面（含原点 P）',
+    // 大三角，质心恰为 (0,0,0)，相机俯视可见
+    vertices: [
+      { pos: [-4, -4, 0], color: rgb(0.8, 0.8, 0.8) },
+      { pos: [4, -4, 0], color: rgb(0.8, 0.8, 0.8) },
+      { pos: [0, 4, 0], color: rgb(0.8, 0.8, 0.8) },
+    ],
+    indices: [0, 1, 2],
+    faceIds: [0],
+    modelMatrix: Array.from(identity()),
+    visible: true,
+  };
+  const occluder: TriangleMesh = {
+    id: 'occluder',
+    name: '挡片三角（可在 z1 / z3 间移动）',
+    vertices: [
+      { pos: [-1, -1, 1], color: rgb(0.95, 0.35, 0.25) },
+      { pos: [1, -1, 1], color: rgb(0.95, 0.35, 0.25) },
+      { pos: [0, 1, 1], color: rgb(0.95, 0.35, 0.25) },
+    ],
+    indices: [0, 1, 2],
+    faceIds: [1],
+    modelMatrix: Array.from(identity()),
+    visible: true,
+  };
+  const cam = defaultCamera();
+  // 从 +Z 上方斜看，使 z=0 接收面与 z=1 挡片都在视锥内
+  cam.eye = [0, -5.5, 2.2];
+  cam.target = [0, 0, 0.6];
+  cam.near = 0.1;
+  cam.far = 60;
+  return {
+    meshes: [ground, occluder],
+    camera: cam,
+    resolution: 512,
+    background: rgb(0.02, 0.02, 0.03),
+    pointLight: {
+      position: [0, 0, 2],
+      ambient: rgb(0.08, 0.08, 0.12),
+      enabled: true,
+    },
+  };
+}
+
+/**
+ * 把点光样例场的挡片整体平移到 z=3（灯的另一侧，线段 P→L 之外）。
+ * 通过修改挡片网格顶点产生新的几何指纹，旧空间索引必须重建。
+ */
+export function moveOccluderBeyondLight(scene: Scene): Scene {
+  return {
+    ...scene,
+    meshes: scene.meshes.map((m) => {
+      if (m.id !== 'occluder') return m;
+      return {
+        ...m,
+        vertices: m.vertices.map((v) => ({
+          pos: [v.pos[0], v.pos[1], v.pos[2] + 2] as [number, number, number],
+          color: { ...v.color },
+        })),
+      };
+    }),
+  };
+}
+
+/** 把挡片移回 z=1（与 moveOccluderBeyondLight 互逆） */
+export function moveOccluderBetween(scene: Scene): Scene {
+  return {
+    ...scene,
+    meshes: scene.meshes.map((m) => {
+      if (m.id !== 'occluder') return m;
+      return {
+        ...m,
+        vertices: m.vertices.map((v) => ({
+          pos: [v.pos[0], v.pos[1], v.pos[2] - 2] as [number, number, number],
+          color: { ...v.color },
+        })),
+      };
+    }),
+  };
+}
+
+/**
+ * 点光阴影压力场：10000 个小三角组成若干紧凑簇，外加 100 片横跨场景的细长挡片，
+ * 以及一个接收地面。小而集中的面适合被空间盒/格整体排除，细长挡片穿过很多格、
+ * 在均匀网格里被大量复制。全部为基础不透明场景，无透明页。
+ */
+export function buildShadowStressScene(seed = 11): Scene {
+  const rnd = mulberry32(seed);
+  const vertices: TriangleMesh['vertices'] = [];
+  const indices: number[] = [];
+  const faceIds: number[] = [];
+  let fid = 0;
+
+  const pushTri = (
+    p0: [number, number, number],
+    p1: [number, number, number],
+    p2: [number, number, number],
+    c: RGB,
+  ) => {
+    const pts = ensureCCW(p0, p1, p2);
+    const base = vertices.length;
+    for (const p of pts) vertices.push({ pos: p, color: { ...c } });
+    indices.push(base, base + 1, base + 2);
+    faceIds.push(fid++);
+  };
+
+  // 1) 一万个小三角，聚成 8 个紧凑簇
+  const CLUSTERS = 8;
+  const clusterCenters: Array<[number, number, number]> = [];
+  for (let k = 0; k < CLUSTERS; k++) {
+    clusterCenters.push([
+      (rnd() - 0.5) * 12,
+      (rnd() - 0.5) * 12,
+      -2 - rnd() * 8,
+    ]);
+  }
+  for (let i = 0; i < 10000; i++) {
+    const ctr = clusterCenters[i % CLUSTERS];
+    const cx = ctr[0] + (rnd() - 0.5) * 1.6;
+    const cy = ctr[1] + (rnd() - 0.5) * 1.6;
+    const cz = ctr[2] + (rnd() - 0.5) * 1.6;
+    const s = 0.04 + rnd() * 0.1;
+    const a0 = rnd() * Math.PI * 2;
+    const a1 = a0 + (1 / 3 + rnd() / 4) * Math.PI * 2;
+    const a2 = a0 + (2 / 3 + rnd() / 4) * Math.PI * 2;
+    const col = rgb(0.25 + rnd() * 0.6, 0.25 + rnd() * 0.6, 0.25 + rnd() * 0.6);
+    pushTri(
+      [cx + Math.cos(a0) * s, cy + Math.sin(a0) * s, cz],
+      [cx + Math.cos(a1) * s, cy + Math.sin(a1) * s, cz + (rnd() - 0.5) * s],
+      [cx + Math.cos(a2) * s, cy + Math.sin(a2) * s, cz + (rnd() - 0.5) * s],
+      col,
+    );
+  }
+
+  const clusterMesh: TriangleMesh = {
+    id: 'clusters-10000',
+    name: '一万小三角（8 簇）',
+    vertices,
+    indices,
+    faceIds,
+    modelMatrix: Array.from(identity()),
+    visible: true,
+  };
+
+  // 2) 100 片横跨场景的细长挡片，深度散布在灯与接收区之间
+  const bladeVerts: TriangleMesh['vertices'] = [];
+  const bladeIdx: number[] = [];
+  const bladeFaceIds: number[] = [];
+  let bfid = fid;
+  for (let i = 0; i < 100; i++) {
+    const z = 1 + rnd() * 6;
+    const yOff = (rnd() - 0.5) * 10;
+    const width = 0.02 + rnd() * 0.06; // 极窄
+    const base = bladeVerts.length;
+    const c = rgb(0.95, 0.4, 0.3);
+    const pts = ensureCCW(
+      [-12, -12 + yOff, z],
+      [12, 12 + yOff, z + (rnd() - 0.5) * 0.6],
+      [-12 + width * 5, -12 + yOff + width, z + 0.2],
+    );
+    for (const p of pts) bladeVerts.push({ pos: p, color: { ...c } });
+    bladeIdx.push(base, base + 1, base + 2);
+    bladeFaceIds.push(bfid++);
+  }
+  const bladeMesh: TriangleMesh = {
+    id: 'blades-100',
+    name: '100 片横跨场景细长挡片',
+    vertices: bladeVerts,
+    indices: bladeIdx,
+    faceIds: bladeFaceIds,
+    modelMatrix: Array.from(identity()),
+    visible: true,
+  };
+
+  // 3) 接收地面（z=0 大三角），面号排在最后
+  const ground: TriangleMesh = {
+    id: 'ground',
+    name: '接收地面',
+    vertices: [
+      { pos: [-16, -16, 0], color: rgb(0.75, 0.75, 0.78) },
+      { pos: [16, -16, 0], color: rgb(0.75, 0.75, 0.78) },
+      { pos: [0, 16, 0], color: rgb(0.75, 0.75, 0.78) },
+    ],
+    indices: [0, 1, 2],
+    faceIds: [bfid],
+    modelMatrix: Array.from(identity()),
+    visible: true,
+  };
+
+  const cam = defaultCamera();
+  cam.eye = [0, -10, 6];
+  cam.target = [0, 0, -2];
+  cam.near = 0.1;
+  cam.far = 80;
+  return {
+    meshes: [clusterMesh, bladeMesh, ground],
+    camera: cam,
+    resolution: 512,
+    background: rgb(0.02, 0.02, 0.03),
+    pointLight: {
+      position: [0, 0, 9],
+      ambient: rgb(0.07, 0.07, 0.1),
+      enabled: true,
+    },
+  };
+}
+
 /** 近平面穿越场景：一个三角形跨在近平面两侧，应被连续裁出多片而非整面消失 */
 export function buildNearClipScene(): Scene {
   const mesh: TriangleMesh = {

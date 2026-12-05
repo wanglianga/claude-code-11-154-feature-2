@@ -6,7 +6,7 @@ import {
   saveSceneRecord,
   isValidScene,
 } from '../raster/storage';
-import type { SavedScene, Scene } from '../raster/types';
+import type { SavedScene, Scene, ShadowExplanation, ShadowIndexMode } from '../raster/types';
 
 interface Props {
   scene: Scene;
@@ -14,9 +14,14 @@ interface Props {
   selectedPixel: { x: number; y: number } | null;
   onRestore: (record: SavedScene) => void;
   notify: (msg: string, ok?: boolean) => void;
+  /** 当前像素的点光阴影解释（含原面来源），随记录持久化，不依赖透明页 */
+  shadowExplanation?: ShadowExplanation | null;
+  shadowIndexMode?: ShadowIndexMode;
 }
 
-export function StoragePanel({ scene, frameId, selectedPixel, onRestore, notify }: Props): React.ReactElement {
+export function StoragePanel({
+  scene, frameId, selectedPixel, onRestore, notify, shadowExplanation, shadowIndexMode,
+}: Props): React.ReactElement {
   const [items, setItems] = useState<SavedScene[]>([]);
   const [name, setName] = React.useState(`场景 ${new Date().toLocaleString()}`);
 
@@ -33,11 +38,19 @@ export function StoragePanel({ scene, frameId, selectedPixel, onRestore, notify 
       scene: structuredClone(scene),
       selectedPixel: selectedPixel ?? undefined,
       frameId,
+      // 显式保存灯位（已在 scene.pointLight 内）与阴影解释的原面来源
+      shadowExplanation: shadowExplanation ? structuredClone(shadowExplanation) : undefined,
+      shadowIndexMode,
     };
     try {
       await saveSceneRecord(record);
       refresh();
-      notify('场景与所选像素已保存到 IndexedDB', true);
+      notify(
+        shadowExplanation
+          ? '场景、所选像素与阴影解释（P/L/首次遮挡面/t/候选依据）已保存'
+          : '场景与所选像素已保存到 IndexedDB',
+        true,
+      );
     } catch (e) {
       notify(`保存失败：${String(e)}`, false);
     }
@@ -70,6 +83,15 @@ export function StoragePanel({ scene, frameId, selectedPixel, onRestore, notify 
                 {new Date(it.savedAt).toLocaleString()} · 帧 #{it.frameId}
                 {it.selectedPixel ? ` · 像素 (${it.selectedPixel.x}, ${it.selectedPixel.y})` : ''}
               </div>
+              {it.shadowExplanation && (
+                <div className="muted small shadow-saved">
+                  阴影解释：P=({it.shadowExplanation.P.map((v) => v.toFixed(2)).join(', ')}) ·
+                  L=({it.shadowExplanation.L.map((v) => v.toFixed(2)).join(', ')}) ·
+                  {it.shadowExplanation.firstOccluder
+                    ? `首次遮挡面 ${it.shadowExplanation.firstOccluder.faceId}（t=${it.shadowExplanation.firstOccluder.t.toFixed(3)}）`
+                    : '无遮挡'}
+                </div>
+              )}
             </div>
             <div className="row-actions">
               <button onClick={() => restore(it.id)}>恢复重绘</button>

@@ -5,23 +5,28 @@ import { PixelInspector } from './components/PixelInspector';
 import { StatsPanel } from './components/StatsPanel';
 import { BenchmarkPanel } from './components/BenchmarkPanel';
 import { StoragePanel } from './components/StoragePanel';
+import { ShadowPanel } from './components/ShadowPanel';
 import { renderFrame, inspectPixel, type RenderOutput } from './raster/rasterizer';
+import { explainShadowPixel } from './raster/shadow';
 import {
   buildDefaultScene,
   buildNearClipScene,
   buildOverlapScene,
+  buildPointLightScene,
   buildScatteredScene,
+  buildShadowStressScene,
 } from './raster/scenes';
 import { runValidations, type ValidationCase } from './raster/validation';
 import { exportColorPng, exportDepthBin, exportDepthCsv, exportDepthPng } from './raster/display';
 import { isValidScene, listSavedScenes } from './raster/storage';
-import type { SavedScene, Scene, TraversalStrategy } from './raster/types';
+import type { SavedScene, Scene, ShadowExplanation, ShadowIndexMode, TraversalStrategy } from './raster/types';
 
-type Tab = 'edit' | 'inspect' | 'stats' | 'validate' | 'storage';
+type Tab = 'edit' | 'shadow' | 'inspect' | 'stats' | 'validate' | 'storage';
 
 export default function App(): React.ReactElement {
   const [scene, setScene] = useState<Scene>(() => buildDefaultScene());
   const [strategy, setStrategy] = useState<TraversalStrategy>('direct-bbox');
+  const [shadowMode, setShadowMode] = useState<ShadowIndexMode>('bvh');
   const [showDepth, setShowDepth] = useState(false);
   const [frame, setFrame] = useState<RenderOutput | null>(null);
   const [selectedPixel, setSelectedPixel] = useState<{ x: number; y: number } | null>(null);
@@ -33,6 +38,8 @@ export default function App(): React.ReactElement {
   const [selectedMeshId, setSelectedMeshId] = useState<string>('');
   const frameSeq = useRef(0);
   const autoTimer = useRef<number | null>(null);
+  // 阴影索引跨帧缓存：同几何同模式拖灯时复用，移动一片面后由指纹判定强制重建
+  const shadowCacheRef = useRef<RenderOutput['shadowCache']>(null);
 
   const notify = (msg: string, ok = true): void => {
     setToast({ msg, ok });
@@ -50,8 +57,14 @@ export default function App(): React.ReactElement {
         if (cancelled || !rec || !isValidScene(rec.scene)) return;
         setScene(rec.scene);
         setSelectedPixel(rec.selectedPixel ?? null);
+        if (rec.shadowIndexMode) setShadowMode(rec.shadowIndexMode);
         frameSeq.current += 1;
-        setFrame(renderFrame(rec.scene, strategy, frameSeq.current));
+        const f = renderFrame(rec.scene, strategy, frameSeq.current, {
+          shadowMode: rec.shadowIndexMode ?? shadowMode,
+          shadowCache: null,
+        });
+        shadowCacheRef.current = f.shadowCache ?? null;
+        setFrame(f);
         setStale(false);
         notify(`已自动恢复最近保存的场景「${rec.name}」并按帧 #${frameSeq.current} 重绘`, true);
       })
@@ -69,9 +82,24 @@ export default function App(): React.ReactElement {
       return;
     }
     frameSeq.current += 1;
-    const f = renderFrame(nextScene, nextStrategy, frameSeq.current);
+    const f = renderFrame(nextScene, nextStrategy, frameSeq.current, {
+      shadowMode,
+      shadowCache: shadowCacheRef.current,
+    });
+    shadowCacheRef.current = f.shadowCache ?? null;
     setFrame(f);
     setStale(false);
+  };
+
+  const changeShadowMode = (m: ShadowIndexMode): void => {
+    setShadowMode(m);
+    shadowCacheRef.current = null; // 换索引模式必须重建
+    if (frame) {
+      frameSeq.current += 1;
+      const f = renderFrame(scene, strategy, frameSeq.current, { shadowMode: m, shadowCache: null });
+      shadowCacheRef.current = f.shadowCache ?? null;
+      setFrame(f);
+    }
   };
 
   const updateScene = (next: Scene): void => {
@@ -93,11 +121,31 @@ export default function App(): React.ReactElement {
     [frame, selectedPixel],
   );
 
+  // 点光阴影解释：与画面同一套原世界三角核验，恢复 P/L/首次遮挡面/t/逐候选依据
+  const shadowExplain = useMemo<ShadowExplanation | null>(() => {
+    if (!frame || !selectedPixel || !scene.pointLight?.enabled || !frame.shadow) return null;
+    return explainShadowPixel(
+      scene,
+      shadowMode,
+      selectedPixel.x,
+      selectedPixel.y,
+      {
+        frameId: frame.frameId,
+        width: frame.width,
+        faceIdBuffer: frame.faceIdBuffer,
+        betaBuffer: frame.betaBuffer,
+        colorBuffer: frame.colorBuffer,
+        materialBuffer: frame.shadow.materialBuffer,
+      },
+    );
+  }, [frame, selectedPixel, scene, shadowMode]);
+
   const loadPreset = (builder: () => Scene): void => {
     const s = builder();
     setScene(s);
     setSelectedPixel(null);
     setStale(true);
+    shadowCacheRef.current = null; // 预设切换几何，索引不可复用
     if (autoRender) doRender(s, strategy);
   };
 
@@ -105,6 +153,7 @@ export default function App(): React.ReactElement {
     setScene(rec.scene);
     setSelectedPixel(rec.selectedPixel ?? null);
     setStale(true);
+    shadowCacheRef.current = null;
     doRender(rec.scene, strategy);
     setTab('inspect');
   };
@@ -149,6 +198,8 @@ export default function App(): React.ReactElement {
             <button onClick={() => loadPreset(buildScatteredScene)}>1000 分散小面</button>
             <button onClick={() => loadPreset(buildOverlapScene)}>1000 斜细长面+重叠</button>
             <button onClick={() => loadPreset(buildNearClipScene)}>穿越近面</button>
+            <button onClick={() => loadPreset(buildPointLightScene)}>点光阴影样例</button>
+            <button onClick={() => loadPreset(buildShadowStressScene)}>万面+细长挡片</button>
           </div>
           <CanvasView
             frame={frame}
@@ -181,6 +232,7 @@ export default function App(): React.ReactElement {
           <nav className="tabs">
             {([
               ['edit', '场景编辑'],
+              ['shadow', '点光阴影'],
               ['inspect', '像素追踪'],
               ['stats', '帧统计/基准'],
               ['validate', '内置验证'],
@@ -200,9 +252,21 @@ export default function App(): React.ReactElement {
                 onSceneChange={updateScene}
               />
             )}
+            {tab === 'shadow' && (
+              <ShadowPanel
+                scene={scene}
+                onSceneChange={updateScene}
+                shadowMode={shadowMode}
+                onShadowModeChange={changeShadowMode}
+                frame={frame}
+                onRender={() => doRender(scene, strategy)}
+                onRenderScene={(s) => doRender(s, strategy)}
+                notify={notify}
+              />
+            )}
             {tab === 'inspect' && (
               <PixelInspector pixel={selectedPixel} traces={traces}
-                frameId={frame?.frameId ?? 0} stale={stale} />
+                frameId={frame?.frameId ?? 0} stale={stale} shadow={shadowExplain} />
             )}
             {tab === 'stats' && (
               <>
@@ -227,7 +291,8 @@ export default function App(): React.ReactElement {
             )}
             {tab === 'storage' && (
               <StoragePanel scene={scene} frameId={frame?.frameId ?? 0}
-                selectedPixel={selectedPixel} onRestore={restore} notify={notify} />
+                selectedPixel={selectedPixel} onRestore={restore} notify={notify}
+                shadowExplanation={shadowExplain} shadowIndexMode={shadowMode} />
             )}
           </div>
         </aside>

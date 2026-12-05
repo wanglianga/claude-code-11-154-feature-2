@@ -12,6 +12,7 @@ import {
   perspective,
   transformPoint,
 } from './math';
+import { runShadowPass, type ShadowIndex } from './shadow';
 import type {
   ClipVertex,
   ClippedTriangle,
@@ -53,6 +54,18 @@ export interface RenderOutput extends FrameResult {
   pieces: ScreenPiece[];
   /** 全局面号 -> meshId */
   faceMeshMap: Map<number, string>;
+  /** 阴影索引缓存（仅点光启用时）：同几何同模式的下一帧拖灯可直接复用，不重建 */
+  shadowCache?: {
+    fingerprint: string;
+    mode: import('./types').ShadowIndexMode;
+    index: ShadowIndex;
+  } | null;
+}
+
+/** renderFrame 的可选参数：阴影索引模式与跨帧索引缓存 */
+export interface RenderOptions {
+  shadowMode?: import('./types').ShadowIndexMode;
+  shadowCache?: RenderOutput['shadowCache'];
 }
 
 /** 有向边 A->B 在 P 处的边函数（左下屏幕坐标，y 向上；CCW 内部为正） */
@@ -281,6 +294,8 @@ interface Buffers {
   color: Float32Array;
   depth: Float32Array;
   face: Int32Array;
+  /** 每像素胜出面的原三角重心 β（3 float/像素），点光阴影页据此恢复世界点 P */
+  beta: Float32Array;
 }
 
 function createBuffers(size: number, bg: RGB): Buffers {
@@ -293,7 +308,8 @@ function createBuffers(size: number, bg: RGB): Buffers {
   }
   const depth = new Float32Array(n).fill(1); // 1 = 最远
   const face = new Int32Array(n).fill(-1);
-  return { color, depth, face };
+  const beta = new Float32Array(n * 3); // 背景保持 0
+  return { color, depth, face, beta };
 }
 
 /** 深度裁决：更小者胜；完全同深度时原面号小者胜。
@@ -327,6 +343,10 @@ interface InterpCoeffs {
   ar: [number, number, number];
   ag: [number, number, number];
   ab: [number, number, number];
+  /** 原三角重心三个分量各自的透视校正系数（Σ(λ β/w)） */
+  bb0: [number, number, number];
+  bb1: [number, number, number];
+  bb2: [number, number, number];
 }
 
 function makeInterp(p: ScreenPiece): InterpCoeffs {
@@ -334,23 +354,38 @@ function makeInterp(p: ScreenPiece): InterpCoeffs {
     z: [p.v[0].ndcZ, p.v[1].ndcZ, p.v[2].ndcZ],
     invW: [1 / p.v[0].w, 1 / p.v[1].w, 1 / p.v[2].w],
     ar: [0, 0, 0], ag: [0, 0, 0], ab: [0, 0, 0],
+    bb0: [0, 0, 0], bb1: [0, 0, 0], bb2: [0, 0, 0],
   };
   for (let i = 0; i < 3; i++) {
     c.ar[i] = c.invW[i] * p.v[i].color.r;
     c.ag[i] = c.invW[i] * p.v[i].color.g;
     c.ab[i] = c.invW[i] * p.v[i].color.b;
+    // 裁剪顶点携带的 bary 是对“原三角形三顶点”的仿射权重，和为 1
+    c.bb0[i] = c.invW[i] * p.v[i].bary[0];
+    c.bb1[i] = c.invW[i] * p.v[i].bary[1];
+    c.bb2[i] = c.invW[i] * p.v[i].bary[2];
   }
   return c;
 }
 
-/** 由三边值直接求屏幕线性深度（[0,1]）与透视校正颜色；深度不做透视校正 */
-function interpAt(e: [number, number, number], area2: number, ic: InterpCoeffs): { d: number; r: number; g: number; b: number } {
+/** 由三边值求屏幕线性深度、透视校正颜色与原三角重心 β；深度不做透视校正 */
+function interpAt(e: [number, number, number], area2: number, ic: InterpCoeffs): {
+  d: number; r: number; g: number; b: number;
+  beta: [number, number, number];
+} {
   const ndc = (e[0] * ic.z[0] + e[1] * ic.z[1] + e[2] * ic.z[2]) / area2;
   const den = (e[0] * ic.invW[0] + e[1] * ic.invW[1] + e[2] * ic.invW[2]) / area2;
   const nr = (e[0] * ic.ar[0] + e[1] * ic.ar[1] + e[2] * ic.ar[2]) / area2;
   const ng = (e[0] * ic.ag[0] + e[1] * ic.ag[1] + e[2] * ic.ag[2]) / area2;
   const nb = (e[0] * ic.ab[0] + e[1] * ic.ab[1] + e[2] * ic.ab[2]) / area2;
-  return { d: ndc * 0.5 + 0.5, r: nr / den, g: ng / den, b: nb / den };
+  const nb0 = (e[0] * ic.bb0[0] + e[1] * ic.bb0[1] + e[2] * ic.bb0[2]) / area2;
+  const nb1 = (e[0] * ic.bb1[0] + e[1] * ic.bb1[1] + e[2] * ic.bb1[2]) / area2;
+  const nb2 = (e[0] * ic.bb2[0] + e[1] * ic.bb2[1] + e[2] * ic.bb2[2]) / area2;
+  return {
+    d: ndc * 0.5 + 0.5,
+    r: nr / den, g: ng / den, b: nb / den,
+    beta: [nb0 / den, nb1 / den, nb2 / den],
+  };
 }
 
 function rasterDirect(
@@ -376,7 +411,7 @@ function rasterDirect(
           edgeInside(e[1], edges[1].acceptZero) &&
           edgeInside(e[2], edges[2].acceptZero);
         if (covered) {
-          const { d, r, g, b } = interpAt(e, p.area2, ic);
+          const { d, r, g, b, beta } = interpAt(e, p.area2, ic);
           const idx = py * size + px;
           if (depthWins(buf.depth, buf.face, idx, d, p.faceId)) {
             buf.depth[idx] = d;
@@ -384,6 +419,9 @@ function rasterDirect(
             buf.color[idx * 3] = r;
             buf.color[idx * 3 + 1] = g;
             buf.color[idx * 3 + 2] = b;
+            buf.beta[idx * 3] = beta[0];
+            buf.beta[idx * 3 + 1] = beta[1];
+            buf.beta[idx * 3 + 2] = beta[2];
             c.depthWrites++;
           }
         }
@@ -497,7 +535,7 @@ function rasterTiled(
                 edgeInside(e[2], edges[2].acceptZero);
             }
             if (covered) {
-              const { d, r, g, b } = interpAt(e, p.area2, ic);
+              const { d, r, g, b, beta } = interpAt(e, p.area2, ic);
               const idx = py * size + px;
               if (depthWins(buf.depth, buf.face, idx, d, p.faceId)) {
                 buf.depth[idx] = d;
@@ -505,6 +543,9 @@ function rasterTiled(
                 buf.color[idx * 3] = r;
                 buf.color[idx * 3 + 1] = g;
                 buf.color[idx * 3 + 2] = b;
+                buf.beta[idx * 3] = beta[0];
+                buf.beta[idx * 3 + 1] = beta[1];
+                buf.beta[idx * 3 + 2] = beta[2];
                 c.depthWrites++;
               }
             }
@@ -519,7 +560,12 @@ function rasterTiled(
 }
 
 /** 渲染一帧。frameId 由调用方递增传入，保证相机稿/裁剪/像素解释同帧对应 */
-export function renderFrame(scene: Scene, strategy: TraversalStrategy, frameId: number): RenderOutput {
+export function renderFrame(
+  scene: Scene,
+  strategy: TraversalStrategy,
+  frameId: number,
+  options: RenderOptions = {},
+): RenderOutput {
   const t0 = performance.now();
   const size = scene.resolution;
   const built = buildScreenPieces(scene);
@@ -528,10 +574,32 @@ export function renderFrame(scene: Scene, strategy: TraversalStrategy, frameId: 
     strategy === 'direct-bbox'
       ? rasterDirect(built.pieces, size, buf)
       : rasterTiled(built.pieces, size, buf);
+
+  // 点光阴影页：光栅化后按原世界三角形做开线段遮挡查询并就地重新着色。
+  let shadowData: RenderOutput['shadow'] = undefined;
+  let shadowCache: RenderOutput['shadowCache'] = null;
+  const shadowMode = options.shadowMode ?? 'brute';
+  if (scene.pointLight?.enabled) {
+    const pass = runShadowPass({
+      scene,
+      light: scene.pointLight,
+      mode: shadowMode,
+      width: size,
+      height: size,
+      faceIdBuffer: buf.face,
+      betaBuffer: buf.beta,
+      colorBuffer: buf.color,
+      cached: options.shadowCache ?? null,
+    });
+    shadowData = pass.data;
+    shadowCache = { fingerprint: pass.fingerprint, mode: shadowMode, index: pass.index };
+  }
+
   const t1 = performance.now();
 
-  // 常驻数组峰值：颜色/深度/面号缓冲 + 分箱引用（Int32 等价 4 字节/引用）
-  const bufferBytes = buf.color.byteLength + buf.depth.byteLength + buf.face.byteLength;
+  // 常驻数组峰值：颜色/深度/面号/重心缓冲 + 分箱引用（Int32 等价 4 字节/引用）
+  const bufferBytes =
+    buf.color.byteLength + buf.depth.byteLength + buf.face.byteLength + buf.beta.byteLength;
   const binBytes =
     strategy === 'tiled-bin'
       ? counters.binReferences * 4 + Math.ceil(size / TILE_SIZE) ** 2 * 16
@@ -544,6 +612,7 @@ export function renderFrame(scene: Scene, strategy: TraversalStrategy, frameId: 
     colorBuffer: buf.color,
     depthBuffer: buf.depth,
     faceIdBuffer: buf.face,
+    betaBuffer: buf.beta,
     clippedPieceCount: built.clippedPieceCount,
     degenerateCount: built.degenerateCount,
     backFaceCount: built.backFaceCount,
@@ -557,6 +626,8 @@ export function renderFrame(scene: Scene, strategy: TraversalStrategy, frameId: 
     elapsedMs: t1 - t0,
     pieces: built.pieces,
     faceMeshMap: built.faceMeshMap,
+    shadow: shadowData,
+    shadowCache,
   };
 }
 
